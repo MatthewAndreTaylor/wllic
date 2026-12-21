@@ -67,6 +67,7 @@ def predict(hl: int, hu: int, left: int, up: int, diag: int) -> int:
 
 @wp.func
 def zigzag(v: int) -> int:
+    # Arithmetic >> 31 copies the 32-bit sign into every bit for the zigzag xor.
     return (v << 1) ^ (v >> 31)
 
 
@@ -133,11 +134,13 @@ def put_gamma(dst: Arr, b: Bits, length: int) -> Bits:
 def adapt(rice: Rice, mapped: int) -> Rice:
     rice.tot += mapped
     rice.cnt += 1
+    # Halve the running total after 32 residuals so k tracks the mean without overflow.
     if rice.cnt >= 32:
         rice.tot = wp.max(rice.tot >> 1, 1)
         rice.cnt = rice.cnt >> 1
     while rice.k > 0 and rice.tot < (rice.cnt << rice.k):
         rice.k -= 1
+    # Cap k at 8 so the Rice remainder fits in one byte.
     while rice.k < 8 and rice.tot >= (rice.cnt << (rice.k + 1)):
         rice.k += 1
     return rice
@@ -147,15 +150,13 @@ def adapt(rice: Rice, mapped: int) -> Rice:
 def put_rice(dst: Arr, b: Bits, rice: Rice, v: int) -> Bits:
     mapped = zigzag(v)
     quotient = mapped >> rice.k
+    # Unary Rice for quotients 0..7; 8 ones plus a 12-bit mapped residual for the rest.
     if quotient < 8:
-        if quotient > 0:
-            b = put_bits(dst, b, (1 << quotient) - 1, quotient)
-        b = put_bits(dst, b, 0, 1)
+        b = put_bits(dst, b, (1 << quotient) - 1, quotient + 1)
         if rice.k > 0:
-            b = put_bits(dst, b, mapped & ((1 << rice.k) - 1), rice.k)
+            b = put_bits(dst, b, mapped, rice.k)
     else:
-        b = put_bits(dst, b, 255, 8)
-        b = put_bits(dst, b, 0, 1)
+        b = put_bits(dst, b, 255, 9)
         b = put_bits(dst, b, mapped, 12)
     return b
 
@@ -165,7 +166,9 @@ def read_gamma(src: Arr, b: Bits) -> Bits:
     zeros = int(0)
     b = pull_bit(src, b)
     bit = int(b.bit)
-    while bit == 0 and zeros < 24:
+    # Stop after 16 leading zeros so a bad stream cannot loop.
+    # k zeros encode runs in [2^k, 2^{k+1}-1], so 16 covers up to 131071 pixels.
+    while bit == 0 and zeros < 16:
         zeros = zeros + 1
         b = pull_bit(src, b)
         bit = int(b.bit)
