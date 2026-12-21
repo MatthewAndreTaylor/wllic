@@ -6,7 +6,7 @@ hits, and Rice-codes every other residual. Neighboring tiles share
 nothing. encode_kernel and decode_kernel compile a specialized kernel
 for one tile size so the local row buffer has a compile-time length.
 Decode must use the same tile size that encode used because the
-10-byte header does not store it.
+12-byte header does not store it.
 """
 
 from __future__ import annotations
@@ -18,14 +18,14 @@ import warp as wp
 
 from wllic.tile import require_tile, tile_kernel
 
-MAGIC = b"li"
-HEADER = 10
+MAGIC = b"wlli"
+HEADER = 12
 Arr = wp.array[wp.uint8]
 Pix = wp.array3d[wp.uint8]
 
 
 def scratch_bytes(tile_w: int, tile_h: int) -> int:
-    return tile_w * tile_h * 8 + 64
+    return tile_w * tile_h * 8
 
 
 def tile_grid(width: int, height: int, tile_w: int, tile_h: int) -> tuple[int, int, int]:
@@ -59,24 +59,20 @@ def predict(hl: int, hu: int, left: int, up: int, diag: int) -> int:
     if hu == 0:
         return left
     if diag >= left and diag >= up:
-        return left if left < up else up
+        return wp.min(left, up)
     if diag <= left and diag <= up:
-        return left if left > up else up
+        return wp.max(left, up)
     return left + up - diag
 
 
 @wp.func
 def zigzag(v: int) -> int:
-    if v >= 0:
-        return v * 2
-    return -v * 2 - 1
+    return (v << 1) ^ (v >> 31)
 
 
 @wp.func
 def unzigzag(mapped: int) -> int:
-    if mapped & 1:
-        return -((mapped + 1) >> 1)
-    return mapped >> 1
+    return (mapped >> 1) ^ -(mapped & 1)
 
 
 @wp.func
@@ -93,22 +89,44 @@ def put_bits(dst: Arr, b: Bits, value: int, count: int) -> Bits:
 
 
 @wp.func
+def pull_bit(src: Arr, b: Bits) -> Bits:
+    if b.n == 0:
+        b.acc = int(src[b.pos])
+        b.pos += 1
+        b.n = 8
+    b.bit = b.acc & 1
+    b.acc = b.acc >> 1
+    b.n -= 1
+    return b
+
+
+@wp.func
+def pull_bits(src: Arr, b: Bits, count: int) -> Bits:
+    while b.n < count:
+        b.acc = b.acc | (int(src[b.pos]) << b.n)
+        b.pos += 1
+        b.n += 8
+    b.value = b.acc & ((1 << count) - 1)
+    b.acc = b.acc >> count
+    b.n -= count
+    return b
+
+
+@wp.func
 def put_gamma(dst: Arr, b: Bits, length: int) -> Bits:
     zeros = int(0)
-    probe = int(length)
+    probe = length
     while probe > 1:
         probe = probe >> 1
-        zeros = zeros + 1
-    i = int(0)
-    while i < zeros:
-        b = put_bits(dst, b, 0, 1)
-        i += 1
-    b = put_bits(dst, b, 1, 1)
-    shift = int(zeros - 1)
-    while shift >= 0:
-        b = put_bits(dst, b, (length >> shift) & 1, 1)
-        shift = shift - 1
-    return b
+        zeros += 1
+    rev = int(0)
+    width = zeros + 1
+    for _ in range(width):
+        rev = (rev << 1) | (length & 1)
+        length = length >> 1
+    if zeros > 0:
+        b = put_bits(dst, b, 0, zeros)
+    return put_bits(dst, b, rev, width)
 
 
 @wp.func
@@ -116,9 +134,7 @@ def adapt(rice: Rice, mapped: int) -> Rice:
     rice.tot += mapped
     rice.cnt += 1
     if rice.cnt >= 32:
-        rice.tot = rice.tot >> 1
-        if rice.tot < 1:
-            rice.tot = 1
+        rice.tot = wp.max(rice.tot >> 1, 1)
         rice.cnt = rice.cnt >> 1
     while rice.k > 0 and rice.tot < (rice.cnt << rice.k):
         rice.k -= 1
@@ -145,30 +161,6 @@ def put_rice(dst: Arr, b: Bits, rice: Rice, v: int) -> Bits:
 
 
 @wp.func
-def pull_bit(src: Arr, b: Bits) -> Bits:
-    if b.n == 0:
-        b.acc = int(src[b.pos])
-        b.pos += 1
-        b.n = 8
-    b.bit = b.acc & 1
-    b.acc = b.acc >> 1
-    b.n -= 1
-    return b
-
-
-@wp.func
-def pull_bits(src: Arr, b: Bits, count: int) -> Bits:
-    value = int(0)
-    shift = int(0)
-    while shift < count:
-        b = pull_bit(src, b)
-        value = value | (int(b.bit) << shift)
-        shift += 1
-    b.value = value
-    return b
-
-
-@wp.func
 def read_gamma(src: Arr, b: Bits) -> Bits:
     zeros = int(0)
     b = pull_bit(src, b)
@@ -178,11 +170,9 @@ def read_gamma(src: Arr, b: Bits) -> Bits:
         b = pull_bit(src, b)
         bit = int(b.bit)
     value = int(1)
-    i = int(0)
-    while i < zeros:
+    for _ in range(zeros):
         b = pull_bit(src, b)
         value = (value << 1) | int(b.bit)
-        i += 1
     b.value = value
     return b
 
@@ -229,60 +219,6 @@ class Cursor:
     diag_g: int
     diag_rg: int
     diag_bg: int
-
-
-@wp.func
-def decode_pixel(
-    data: Arr,
-    pix: Pix,
-    row: wp.array[wp.int32],
-    cur: Cursor,
-    lx: int,
-    ly: int,
-    x0: int,
-    y0: int,
-    tile_w: int,
-) -> Cursor:
-    res_g = int(0)
-    res_rg = int(0)
-    res_bg = int(0)
-    if cur.remaining > 0:
-        cur.remaining = cur.remaining - 1
-    else:
-        cur.bits = pull_bit(data, cur.bits)
-        if cur.bits.bit == 0:
-            cur.bits = read_gamma(data, cur.bits)
-            cur.remaining = cur.bits.value - 1
-        else:
-            cur.bits = read_rice(data, cur.bits, cur.rice_g)
-            cur.rice_g = adapt(cur.rice_g, cur.bits.value)
-            res_g = unzigzag(cur.bits.value)
-            cur.bits = read_rice(data, cur.bits, cur.rice_rg)
-            cur.rice_rg = adapt(cur.rice_rg, cur.bits.value)
-            res_rg = unzigzag(cur.bits.value)
-            cur.bits = read_rice(data, cur.bits, cur.rice_bg)
-            cur.rice_bg = adapt(cur.rice_bg, cur.bits.value)
-            res_bg = unzigzag(cur.bits.value)
-    up_g = row[lx]
-    up_rg = row[tile_w + lx]
-    up_bg = row[tile_w * 2 + lx]
-    hl = int(lx > 0)
-    hu = int(ly > 0)
-    cur.left_g = predict(hl, hu, cur.left_g, up_g, cur.diag_g) + res_g
-    cur.left_rg = predict(hl, hu, cur.left_rg, up_rg, cur.diag_rg) + res_rg
-    cur.left_bg = predict(hl, hu, cur.left_bg, up_bg, cur.diag_bg) + res_bg
-    cur.diag_g = up_g
-    cur.diag_rg = up_rg
-    cur.diag_bg = up_bg
-    row[lx] = cur.left_g
-    row[tile_w + lx] = cur.left_rg
-    row[tile_w * 2 + lx] = cur.left_bg
-    y = y0 + ly
-    x = x0 + lx
-    pix[y, x, 0] = wp.uint8(cur.left_g + cur.left_rg)
-    pix[y, x, 1] = wp.uint8(cur.left_g)
-    pix[y, x, 2] = wp.uint8(cur.left_g + cur.left_bg)
-    return cur
 
 
 @tile_kernel
@@ -365,7 +301,58 @@ def encode_kernel(tile_w: int, tile_h: int, row_len: int):
 
     return encode_tiles
 
-
+@wp.func
+def decode_pixel(
+    data: Arr,
+    pix: Pix,
+    row: wp.array[wp.int32],
+    cur: Cursor,
+    lx: int,
+    ly: int,
+    x0: int,
+    y0: int,
+    tile_w: int,
+) -> Cursor:
+    res_g = int(0)
+    res_rg = int(0)
+    res_bg = int(0)
+    if cur.remaining > 0:
+        cur.remaining = cur.remaining - 1
+    else:
+        cur.bits = pull_bit(data, cur.bits)
+        if cur.bits.bit == 0:
+            cur.bits = read_gamma(data, cur.bits)
+            cur.remaining = cur.bits.value - 1
+        else:
+            cur.bits = read_rice(data, cur.bits, cur.rice_g)
+            cur.rice_g = adapt(cur.rice_g, cur.bits.value)
+            res_g = unzigzag(cur.bits.value)
+            cur.bits = read_rice(data, cur.bits, cur.rice_rg)
+            cur.rice_rg = adapt(cur.rice_rg, cur.bits.value)
+            res_rg = unzigzag(cur.bits.value)
+            cur.bits = read_rice(data, cur.bits, cur.rice_bg)
+            cur.rice_bg = adapt(cur.rice_bg, cur.bits.value)
+            res_bg = unzigzag(cur.bits.value)
+    up_g = row[lx]
+    up_rg = row[tile_w + lx]
+    up_bg = row[tile_w * 2 + lx]
+    hl = int(lx > 0)
+    hu = int(ly > 0)
+    cur.left_g = predict(hl, hu, cur.left_g, up_g, cur.diag_g) + res_g
+    cur.left_rg = predict(hl, hu, cur.left_rg, up_rg, cur.diag_rg) + res_rg
+    cur.left_bg = predict(hl, hu, cur.left_bg, up_bg, cur.diag_bg) + res_bg
+    cur.diag_g = up_g
+    cur.diag_rg = up_rg
+    cur.diag_bg = up_bg
+    row[lx] = cur.left_g
+    row[tile_w + lx] = cur.left_rg
+    row[tile_w * 2 + lx] = cur.left_bg
+    y = y0 + ly
+    x = x0 + lx
+    pix[y, x, 0] = wp.uint8(cur.left_g + cur.left_rg)
+    pix[y, x, 1] = wp.uint8(cur.left_g)
+    pix[y, x, 2] = wp.uint8(cur.left_g + cur.left_bg)
+    return cur
 
 @tile_kernel
 def decode_kernel(tile_w: int, tile_h: int, row_len: int):
@@ -420,7 +407,7 @@ def _pack(w: int, h: int, payload, lengths, device: str, pinned):
     total = int(payload.shape[0])
     data_start = HEADER + 4 * (n + 1)
     end = data_start + total
-    header = struct.pack(">2sII", MAGIC, w, h)
+    header = struct.pack(">4sII", MAGIC, w, h)
     table = np.empty(n + 1, dtype=np.uint32)
     table[0] = data_start
     table[1:] = data_start + np.cumsum(lengths, dtype=np.int64)
@@ -498,9 +485,9 @@ def decode_tiles(
     kernel,
     device: str = "cuda:0",
 ) -> np.ndarray:
-    magic, w, h = struct.unpack_from(">2sII", data)
+    magic, w, h = struct.unpack_from(">4sII", data)
     if magic != MAGIC:
-        raise ValueError("bad magic")
+        raise ValueError(f"bad magic {magic} in header, expected {MAGIC}")
     tx, _ty, n = tile_grid(w, h, tile_w, tile_h)
     src = wp.array(np.frombuffer(data, dtype=np.uint8), device=device)
     out = wp.empty((h, w, 3), dtype=wp.uint8, device=device)

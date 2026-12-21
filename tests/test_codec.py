@@ -27,8 +27,8 @@ class CodecTest(unittest.TestCase):
         ]
         for image in images:
             blob = encode(image)
-            self.assertEqual(blob[:2], MAGIC)
-            self.assertEqual(HEADER, 10)
+            self.assertEqual(blob[:4], MAGIC)
+            self.assertEqual(HEADER, 12)
             self.assertEqual((TILE_W, TILE_H), (32, 16))
             self.assertTrue(np.array_equal(decode(blob), image))
 

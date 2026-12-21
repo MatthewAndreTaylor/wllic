@@ -86,7 +86,7 @@ export default function WllicBenchmark() {
       </Row>
 
       <Callout tone="info" title="Default stays 32x16">
-        Encode and decode take tile_w and tile_h. The 10-byte header does not
+        Encode and decode take tile_w and tile_h. The header does not
         store tile size, so decode must use the same shape. Default is 32x16.
         Smaller tiles are faster and larger.
       </Callout>
@@ -251,7 +251,7 @@ export default function WllicBenchmark() {
         />
         <Text size="small" tone="tertiary">
           Horizontal axis: encoded file size (MB, 1 MB = 1,000,000 bytes).
-          Vertical axis: tile shape. Size includes the 10-byte header, tile
+          Vertical axis: tile shape. Size includes the header, tile
           offset table, and Rice payload. Dashed lines are the median Pillow
           PNG and reference QOI sizes for the same images. Axis starts above
           zero so the cluster stays readable.
