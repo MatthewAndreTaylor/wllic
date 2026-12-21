@@ -1,0 +1,2 @@
+numpy>=1.23
+warp-lang>=1.15

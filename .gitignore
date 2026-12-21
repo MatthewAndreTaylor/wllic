@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.bench-images/
+*.egg-info/
+.pytest_cache/
+benchmarks/artifacts/*.json
+wllic.egg-info/
