@@ -47,6 +47,10 @@ Smaller size and lower time are better. Uncompressed 1080p RGB is 6.221 MB.
 ![Total encoded file size by tile shape](benchmarks/artifacts/size-by-tile.svg)
 <!-- benchmarks:end -->
 
+## License
+
+MIT. See [LICENSE](LICENSE).
+
 ## Citations
 
 ```tex
