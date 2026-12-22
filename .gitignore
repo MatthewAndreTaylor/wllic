@@ -5,5 +5,6 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 benchmarks/artifacts/*.json
+benchmarks/artifacts/divergence-work/
 wllic.egg-info/
 *.o

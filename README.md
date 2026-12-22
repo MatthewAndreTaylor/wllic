@@ -47,6 +47,20 @@ Smaller size and lower time are better. Uncompressed 1080p RGB is 6.221 MB.
 ![Total encoded file size by tile shape](benchmarks/artifacts/size-by-tile.svg)
 <!-- benchmarks:end -->
 
+## Nsight benchmarks
+
+Warp divergence benchmarks use Nsight Compute. It needs readable GPU performance counters:
+
+```text
+uv run python benchmarks/divergence.py
+```
+
+The chart reports average active threads per issued warp instruction, out of 32, for 16x16 encode and decode on the same 1080p inputs plus zeros, noise, and checkerboard tiles. A 3x3 convolution kernel is the full-warp baseline. Rebuild the chart from an existing JSON file with `uv run python benchmarks/divergence.py --chart-only`. The checkerboard alternates all-zero 16x16 tiles with random-noise tiles, so neighboring lanes in a warp take different run and residual paths.
+
+<!-- nsight_benchmarks:start -->
+![Active threads per issued warp instruction](benchmarks/artifacts/warp-divergence.svg)
+<!-- nsight_benchmarks:end -->
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

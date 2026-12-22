@@ -52,17 +52,10 @@ class Rice:
 
 @wp.func
 def predict(hl: int, hu: int, left: int, up: int, diag: int) -> int:
-    if hl == 0 and hu == 0:
-        return 0
-    if hl == 0:
-        return up
-    if hu == 0:
-        return left
-    if diag >= left and diag >= up:
-        return wp.min(left, up)
-    if diag <= left and diag <= up:
-        return wp.max(left, up)
-    return left + up - diag
+    # Median of left, up, and left+up-diag. Edges select the one neighbor that exists.
+    base = left + up - diag
+    med = wp.max(wp.min(left, up), wp.min(wp.max(left, up), base))
+    return hl * hu * med + (1 - hl) * hu * up + hl * (1 - hu) * left
 
 
 @wp.func
@@ -138,11 +131,12 @@ def adapt(rice: Rice, mapped: int) -> Rice:
     if rice.cnt >= 32:
         rice.tot = wp.max(rice.tot >> 1, 1)
         rice.cnt = rice.cnt >> 1
-    while rice.k > 0 and rice.tot < (rice.cnt << rice.k):
-        rice.k -= 1
     # Cap k at 8 so the Rice remainder fits in one byte.
-    while rice.k < 8 and rice.tot >= (rice.cnt << (rice.k + 1)):
-        rice.k += 1
+    # k is the largest value in 0..8 with tot >= cnt << k, matching the while-loop updates.
+    k = int(0)
+    for cand in range(8):
+        k += int(rice.tot >= (rice.cnt << (cand + 1)))
+    rice.k = k
     return rice
 
 

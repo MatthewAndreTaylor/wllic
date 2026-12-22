@@ -33,7 +33,14 @@ from benchmarks.support import (
     time_gpu,
     time_wall,
 )
-from wllic.codec import HEADER_BYTES, compact_tiles, scratch_bytes, tile_grid
+from wllic.codec import (
+    HEADER_BYTES,
+    compact_tiles,
+    decode_kernel,
+    encode_kernel,
+    scratch_bytes,
+    tile_grid,
+)
 from wllic.runtime import TILE_H, TILE_W, decode, encode, kernels
 
 ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
@@ -55,8 +62,8 @@ SHAPES = [
 
 
 def time_kernels(image: np.ndarray, tile_w: int, tile_h: int, start: wp.Event, end: wp.Event) -> dict:
-    encode_tiles = kernels(tile_w, tile_h)
-    decode_tiles = kernels(tile_w, tile_h, decode=True)
+    encode_tiles = kernels(encode_kernel, tile_w, tile_h)
+    decode_tiles = kernels(decode_kernel, tile_w, tile_h)
     scratch = scratch_bytes(tile_w, tile_h)
     height, width = int(image.shape[0]), int(image.shape[1])
     tiles_x, _tiles_y, count = tile_grid(width, height, tile_w, tile_h)
@@ -90,7 +97,7 @@ def time_kernels(image: np.ndarray, tile_w: int, tile_h: int, start: wp.Event, e
         wp.launch_tiled(
             compact_tiles,
             dim=count,
-            inputs=[scratch_buf, lengths_buf, offset_buf, count, scratch, payload],
+            inputs=[scratch_buf, lengths_buf, offset_buf, scratch, payload],
             block_dim=128,
             device=DEVICE,
         )
