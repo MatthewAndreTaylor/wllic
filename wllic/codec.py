@@ -6,7 +6,7 @@ hits, and Rice-codes every other residual. Neighboring tiles share
 nothing. encode_kernel and decode_kernel compile a specialized kernel
 for one tile size so the local row buffer has a compile-time length.
 Decode must use the same tile size that encode used because the
-12-byte header does not store it.
+header does not store it.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import warp as wp
 from wllic.tile import require_tile, tile_kernel
 
 MAGIC = b"wlli"
-HEADER = 12
+HEADER_BYTES = 12
 Arr = wp.array[wp.uint8]
 Pix = wp.array3d[wp.uint8]
 
@@ -209,19 +209,11 @@ def load_u32(data: Arr, at: int) -> int:
     return (int(data[at]) << 24) | (int(data[at + 1]) << 16) | (int(data[at + 2]) << 8) | int(data[at + 3])
 
 
-@wp.struct
-class Cursor:
-    bits: Bits
-    rice_g: Rice
-    rice_rg: Rice
-    rice_bg: Rice
-    remaining: int
-    left_g: int
-    left_rg: int
-    left_bg: int
-    diag_g: int
-    diag_rg: int
-    diag_bg: int
+@wp.func
+def tile_bounds(tile: int, tx: int, tile_w: int, tile_h: int, w: int, h: int) -> tuple[int, int, int, int]:
+    x0 = (tile % tx) * tile_w
+    y0 = (tile // tx) * tile_h
+    return x0, y0, wp.min(tile_w, w - x0), wp.min(tile_h, h - y0)
 
 
 @tile_kernel
@@ -239,70 +231,80 @@ def encode_kernel(tile_w: int, tile_h: int, row_len: int):
     ):
         row = wp.zeros(shape=row_len, dtype=wp.int32)
         tile = wp.tid()
-        if tile < n:
-            x0 = (tile % tx) * tile_w
-            y0 = (tile // tx) * tile_h
-            tw = wp.min(tile_w, w - x0)
-            th = wp.min(tile_h, h - y0)
-            bits = Bits()
-            bits.pos = tile * scratch
-            rice_g = Rice(k=0, tot=1, cnt=1)
-            rice_rg = Rice(k=0, tot=1, cnt=1)
-            rice_bg = Rice(k=0, tot=1, cnt=1)
-            run = int(0)
-            for ly in range(tile_h):
-                if ly < th:
-                    left_g = int(0)
-                    left_rg = int(0)
-                    left_bg = int(0)
-                    diag_g = int(0)
-                    diag_rg = int(0)
-                    diag_bg = int(0)
-                    for lx in range(tile_w):
-                        if lx < tw:
-                            y = y0 + ly
-                            x = x0 + lx
-                            g = int(pix[y, x, 1])
-                            rg = int(pix[y, x, 0]) - g
-                            bg = int(pix[y, x, 2]) - g
-                            up_g = row[lx]
-                            up_rg = row[tile_w + lx]
-                            up_bg = row[tile_w * 2 + lx]
-                            hl = int(lx > 0)
-                            hu = int(ly > 0)
-                            res_g = g - predict(hl, hu, left_g, up_g, diag_g)
-                            res_rg = rg - predict(hl, hu, left_rg, up_rg, diag_rg)
-                            res_bg = bg - predict(hl, hu, left_bg, up_bg, diag_bg)
-                            if res_g == 0 and res_rg == 0 and res_bg == 0:
-                                run = run + 1
-                            else:
-                                if run > 0:
-                                    bits = put_gamma(scratch_buf, put_bits(scratch_buf, bits, 0, 1), run)
-                                    run = 0
-                                bits = put_bits(scratch_buf, bits, 1, 1)
-                                bits = put_rice(scratch_buf, bits, rice_g, res_g)
-                                rice_g = adapt(rice_g, zigzag(res_g))
-                                bits = put_rice(scratch_buf, bits, rice_rg, res_rg)
-                                rice_rg = adapt(rice_rg, zigzag(res_rg))
-                                bits = put_rice(scratch_buf, bits, rice_bg, res_bg)
-                                rice_bg = adapt(rice_bg, zigzag(res_bg))
-                            diag_g = up_g
-                            diag_rg = up_rg
-                            diag_bg = up_bg
-                            left_g = g
-                            left_rg = rg
-                            left_bg = bg
-                            row[lx] = g
-                            row[tile_w + lx] = rg
-                            row[tile_w * 2 + lx] = bg
-            if run > 0:
-                bits = put_gamma(scratch_buf, put_bits(scratch_buf, bits, 0, 1), run)
-            if bits.n > 0:
-                scratch_buf[bits.pos] = wp.uint8(bits.acc & 255)
-                bits.pos = bits.pos + 1
-            lengths[tile] = bits.pos - tile * scratch
+        x0, y0, tw, th = tile_bounds(tile, tx, tile_w, tile_h, w, h)
+        bits = Bits()
+        bits.pos = tile * scratch
+        rice_g = Rice(k=0, tot=1, cnt=1)
+        rice_rg = Rice(k=0, tot=1, cnt=1)
+        rice_bg = Rice(k=0, tot=1, cnt=1)
+        run = int(0)
+        for ly in range(th):
+            left_g = int(0)
+            left_rg = int(0)
+            left_bg = int(0)
+            diag_g = int(0)
+            diag_rg = int(0)
+            diag_bg = int(0)
+            for lx in range(tw):
+                y = y0 + ly
+                x = x0 + lx
+                g = int(pix[y, x, 1])
+                rg = int(pix[y, x, 0]) - g
+                bg = int(pix[y, x, 2]) - g
+                up_g = row[lx]
+                up_rg = row[tile_w + lx]
+                up_bg = row[tile_w * 2 + lx]
+                hl = int(lx > 0)
+                hu = int(ly > 0)
+                res_g = g - predict(hl, hu, left_g, up_g, diag_g)
+                res_rg = rg - predict(hl, hu, left_rg, up_rg, diag_rg)
+                res_bg = bg - predict(hl, hu, left_bg, up_bg, diag_bg)
+                if res_g == 0 and res_rg == 0 and res_bg == 0:
+                    run = run + 1
+                else:
+                    if run > 0:
+                        bits = put_gamma(scratch_buf, put_bits(scratch_buf, bits, 0, 1), run)
+                        run = 0
+                    bits = put_bits(scratch_buf, bits, 1, 1)
+                    bits = put_rice(scratch_buf, bits, rice_g, res_g)
+                    rice_g = adapt(rice_g, zigzag(res_g))
+                    bits = put_rice(scratch_buf, bits, rice_rg, res_rg)
+                    rice_rg = adapt(rice_rg, zigzag(res_rg))
+                    bits = put_rice(scratch_buf, bits, rice_bg, res_bg)
+                    rice_bg = adapt(rice_bg, zigzag(res_bg))
+                diag_g = up_g
+                diag_rg = up_rg
+                diag_bg = up_bg
+                left_g = g
+                left_rg = rg
+                left_bg = bg
+                row[lx] = g
+                row[tile_w + lx] = rg
+                row[tile_w * 2 + lx] = bg
+        if run > 0:
+            bits = put_gamma(scratch_buf, put_bits(scratch_buf, bits, 0, 1), run)
+        if bits.n > 0:
+            scratch_buf[bits.pos] = wp.uint8(bits.acc & 255)
+            bits.pos = bits.pos + 1
+        lengths[tile] = bits.pos - tile * scratch
 
     return encode_tiles
+
+
+@wp.struct
+class Cursor:
+    bits: Bits
+    rice_g: Rice
+    rice_rg: Rice
+    rice_bg: Rice
+    remaining: int
+    left_g: int
+    left_rg: int
+    left_bg: int
+    diag_g: int
+    diag_rg: int
+    diag_bg: int
+
 
 @wp.func
 def decode_pixel(
@@ -357,30 +359,27 @@ def decode_pixel(
     pix[y, x, 2] = wp.uint8(cur.left_g + cur.left_bg)
     return cur
 
+
 @tile_kernel
 def decode_kernel(tile_w: int, tile_h: int, row_len: int):
     def decode_tiles(data: Arr, w: int, h: int, tx: int, n: int, pix: Pix):
         row = wp.zeros(shape=row_len, dtype=wp.int32)
         tile = wp.tid()
-        if tile < n:
-            x0 = (tile % tx) * tile_w
-            y0 = (tile // tx) * tile_h
-            tw = wp.min(tile_w, w - x0)
-            th = wp.min(tile_h, h - y0)
-            cur = Cursor()
-            cur.bits.pos = load_u32(data, HEADER + tile * 4)
-            cur.rice_g = Rice(k=0, tot=1, cnt=1)
-            cur.rice_rg = Rice(k=0, tot=1, cnt=1)
-            cur.rice_bg = Rice(k=0, tot=1, cnt=1)
-            for ly in range(th):
-                cur.left_g = 0
-                cur.left_rg = 0
-                cur.left_bg = 0
-                cur.diag_g = 0
-                cur.diag_rg = 0
-                cur.diag_bg = 0
-                for lx in range(tw):
-                    cur = decode_pixel(data, pix, row, cur, lx, ly, x0, y0, tile_w)
+        x0, y0, tw, th = tile_bounds(tile, tx, tile_w, tile_h, w, h)
+        cur = Cursor()
+        cur.bits.pos = load_u32(data, HEADER_BYTES + tile * 4)
+        cur.rice_g = Rice(k=0, tot=1, cnt=1)
+        cur.rice_rg = Rice(k=0, tot=1, cnt=1)
+        cur.rice_bg = Rice(k=0, tot=1, cnt=1)
+        for ly in range(th):
+            cur.left_g = int(0)
+            cur.left_rg = int(0)
+            cur.left_bg = int(0)
+            cur.diag_g = int(0)
+            cur.diag_rg = int(0)
+            cur.diag_bg = int(0)
+            for lx in range(tw):
+                cur = decode_pixel(data, pix, row, cur, lx, ly, x0, y0, tile_w)
 
     return decode_tiles
 
@@ -390,25 +389,23 @@ def compact_tiles(
     scratch_buf: Arr,
     lengths: wp.array[wp.int32],
     offsets: wp.array[wp.int32],
-    n: int,
     scratch: int,
     payload: Arr,
 ):
     tile, lane = wp.tid()
-    if tile < n:
-        src = tile * scratch
-        dst = offsets[tile]
-        length = lengths[tile]
-        i = lane
-        while i < length:
-            payload[dst + i] = scratch_buf[src + i]
-            i = i + wp.block_dim()
+    src = tile * scratch
+    dst = offsets[tile]
+    length = lengths[tile]
+    i = lane
+    while i < length:
+        payload[dst + i] = scratch_buf[src + i]
+        i = i + wp.block_dim()
 
 
 def _pack(w: int, h: int, payload, lengths, device: str, pinned):
     n = int(lengths.shape[0])
     total = int(payload.shape[0])
-    data_start = HEADER + 4 * (n + 1)
+    data_start = HEADER_BYTES + 4 * (n + 1)
     end = data_start + total
     header = struct.pack(">4sII", MAGIC, w, h)
     table = np.empty(n + 1, dtype=np.uint32)
@@ -417,8 +414,8 @@ def _pack(w: int, h: int, payload, lengths, device: str, pinned):
     if pinned is None or int(pinned.shape[0]) < end:
         pinned = wp.empty(end, dtype=wp.uint8, device="cpu", pinned=True)
     file_np = pinned.numpy()
-    file_np[:HEADER] = np.frombuffer(header, dtype=np.uint8)
-    file_np[HEADER:data_start] = np.frombuffer(table.astype(">u4").tobytes(), dtype=np.uint8)
+    file_np[:HEADER_BYTES] = np.frombuffer(header, dtype=np.uint8)
+    file_np[HEADER_BYTES:data_start] = np.frombuffer(table.astype(">u4").tobytes(), dtype=np.uint8)
     if total > 0:
         tail = wp.array(
             ptr=int(pinned.ptr) + data_start,
@@ -473,7 +470,7 @@ def encode_tiles(
     wp.launch_tiled(
         compact_tiles,
         dim=n,
-        inputs=[scratch_buf, lengths_buf, wp.array(offsets, dtype=wp.int32, device=device), n, scratch, payload],
+        inputs=[scratch_buf, lengths_buf, wp.array(offsets, dtype=wp.int32, device=device), scratch, payload],
         block_dim=128,
         device=device,
     )
