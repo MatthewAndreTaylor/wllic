@@ -1,9 +1,9 @@
-"""Run the WLLIC benchmark and write the dashboard artifact.
+"""Run the WLLIC benchmark and write JSON results plus SVG charts.
 
-    python benchmarks/run.py
+    uv run python benchmarks/run.py
 
 PNG comparison and JPEG photo loading need Pillow:
-    pip install 'wllic[pillow]'
+    uv sync --extra pillow
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from benchmarks.dashboard import write_dashboard
+from benchmarks.report import write_reports
 from benchmarks.images import RAW_BYTES, load_images
 from benchmarks.support import (
     GPU_ITERS,
@@ -33,7 +33,7 @@ from benchmarks.support import (
     time_gpu,
     time_wall,
 )
-from wllic.codec import HEADER, compact_tiles, scratch_bytes, tile_grid
+from wllic.codec import HEADER_BYTES, compact_tiles, scratch_bytes, tile_grid
 from wllic.runtime import TILE_H, TILE_W, decode, encode, kernels
 
 ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
@@ -236,7 +236,7 @@ def main() -> None:
         "width": 1920,
         "height": 1080,
         "raw_bytes": RAW_BYTES,
-        "header": HEADER,
+        "header": HEADER_BYTES,
         "default_tile": f"{TILE_W}x{TILE_H}",
         "gpu_iters": GPU_ITERS,
         "wall_iters": WALL_ITERS,
@@ -249,13 +249,14 @@ def main() -> None:
     ARTIFACTS.mkdir(exist_ok=True)
     results_path = ARTIFACTS / "results.json"
     results_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    canvas_path = write_dashboard(results)
+    report_paths = write_reports(results)
     print(f"\nwrote {results_path}", flush=True)
-    print(f"wrote {canvas_path}", flush=True)
+    for path in report_paths.values():
+        print(f"wrote {path}", flush=True)
 
     default_rows = [row for row in tile_rows if row["tile"] == results["default_tile"]]
     print(
-        "median 32x16 wall "
+        f"median {results['default_tile']} wall "
         f"{median_ms([row['wall'] for row in default_rows]):.3f} ms  "
         f"{median_ms([row['bpp'] for row in default_rows]):.3f} B/px",
         flush=True,

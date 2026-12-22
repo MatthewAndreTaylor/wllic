@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import warp as wp
 
-QOI_DIR = Path(__file__).resolve().parents[1] / "third_party" / "qoi"
+ROOT = Path(__file__).resolve().parents[1]
+QOI_CACHE = ROOT / ".bench-qoi"
+QOI_WRAPPER = Path(__file__).resolve().parent / "qoi_ref.c"
+QOI_COMMIT = "4ab68bbd20618a663255625160c40875713f5485"
+QOI_SHA256 = "7de6fca1a285b1c20d38f2723dec8b774eb9f144edb9710800a95feeea09375a"
+QOI_URL = f"https://raw.githubusercontent.com/phoboslab/qoi/{QOI_COMMIT}/qoi.h"
 GPU_ITERS = 30
 WALL_ITERS = 20
 
@@ -45,11 +53,52 @@ def time_wall(fn, iters: int = WALL_ITERS, warmup: int = 3) -> float:
     return median_ms(samples)
 
 
+def _qoi_header_ok(path: Path) -> bool:
+    return path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == QOI_SHA256
+
+
+def fetch_qoi_header() -> Path:
+    QOI_CACHE.mkdir(exist_ok=True)
+    header = QOI_CACHE / "qoi.h"
+    if _qoi_header_ok(header):
+        return header
+    print("fetching reference qoi.h ...", flush=True)
+    last_error = None
+    data = b""
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(QOI_URL, timeout=90) as response:
+                data = response.read()
+            break
+        except (urllib.error.URLError, TimeoutError) as exc:
+            last_error = exc
+            time.sleep(4 * (attempt + 1))
+    else:
+        raise RuntimeError(f"download failed for qoi.h: {last_error}")
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != QOI_SHA256:
+        raise RuntimeError(f"downloaded qoi.h hash {digest} did not match {QOI_SHA256}")
+    header.write_bytes(data)
+    return header
+
+
+def _sync_qoi_wrapper() -> Path:
+    cached = QOI_CACHE / "qoi_ref.c"
+    data = QOI_WRAPPER.read_bytes()
+    if not cached.exists() or cached.read_bytes() != data:
+        cached.write_bytes(data)
+    return cached
+
+
 def build_qoi_dll() -> Path:
-    dll = QOI_DIR / "qoi_ref.dll"
-    src = QOI_DIR / "qoi_ref.c"
-    header = QOI_DIR / "qoi.h"
-    if dll.exists() and dll.stat().st_mtime >= src.stat().st_mtime and dll.stat().st_mtime >= header.stat().st_mtime:
+    header = fetch_qoi_header()
+    src = _sync_qoi_wrapper()
+    dll = QOI_CACHE / "qoi_ref.dll"
+    if (
+        dll.exists()
+        and dll.stat().st_mtime >= src.stat().st_mtime
+        and dll.stat().st_mtime >= header.stat().st_mtime
+    ):
         return dll
     vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
     if not vswhere.exists():
@@ -70,7 +119,7 @@ def build_qoi_dll() -> Path:
     vcvars = Path(install) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
     cmd = f'call "{vcvars}" && cl /nologo /O2 /LD /Fe:qoi_ref.dll qoi_ref.c'
     print("compiling reference qoi.h ...", flush=True)
-    subprocess.check_call(cmd, cwd=QOI_DIR, shell=True)
+    subprocess.check_call(cmd, cwd=QOI_CACHE, shell=True)
     return dll
 
 
@@ -155,7 +204,7 @@ def _pil_image():
     try:
         from PIL import Image
     except ImportError as exc:
-        raise RuntimeError("PNG benchmarks need Pillow: pip install 'wllic[pillow]'") from exc
+        raise RuntimeError("PNG benchmarks need Pillow: uv sync --extra pillow") from exc
     return Image
 
 

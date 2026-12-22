@@ -4,9 +4,8 @@ import unittest
 
 import numpy as np
 
-from wllic.codec import HEADER, MAGIC
-from wllic.runtime import decode, encode
-from wllic.tile import TILE_H, TILE_W
+from wllic.codec import HEADER_BYTES, MAGIC
+from wllic.runtime import TILE_H, TILE_W, decode, encode
 
 
 class CodecTest(unittest.TestCase):
@@ -28,8 +27,8 @@ class CodecTest(unittest.TestCase):
         for image in images:
             blob = encode(image)
             self.assertEqual(blob[:4], MAGIC)
-            self.assertEqual(HEADER, 12)
-            self.assertEqual((TILE_W, TILE_H), (32, 16))
+            self.assertEqual(HEADER_BYTES, 12)
+            self.assertEqual((TILE_W, TILE_H), (16, 16))
             self.assertTrue(np.array_equal(decode(blob), image))
 
     def test_generic_tile_roundtrip(self):
