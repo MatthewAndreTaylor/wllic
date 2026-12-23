@@ -69,13 +69,13 @@ def time_kernels(image: np.ndarray, tile_w: int, tile_h: int, start: wp.Event, e
     tiles_x, _tiles_y, count = tile_grid(width, height, tile_w, tile_h)
     pixels = wp.array(image, dtype=wp.uint8, device=DEVICE)
     scratch_buf = wp.empty(count * scratch, dtype=wp.uint8, device=DEVICE)
-    lengths_buf = wp.empty(count, dtype=wp.int32, device=DEVICE)
+    offsets_buf = wp.empty(count + 1, dtype=wp.int32, device=DEVICE)
 
     def encode_once():
         wp.launch(
             encode_tiles,
             dim=count,
-            inputs=[pixels, width, height, tiles_x, scratch_buf, lengths_buf],
+            inputs=[pixels, width, height, tiles_x, scratch_buf, offsets_buf],
             block_dim=128,
             device=DEVICE,
         )
@@ -85,19 +85,15 @@ def time_kernels(image: np.ndarray, tile_w: int, tile_h: int, start: wp.Event, e
     wp.synchronize_device(DEVICE)
     encode_ms = time_gpu(start, end, encode_once)
 
-    lengths = lengths_buf.numpy()
-    offsets = np.zeros(count, dtype=np.int32)
-    if count > 1:
-        offsets[1:] = np.cumsum(lengths[:-1], dtype=np.int64)
-    total = int(lengths.sum())
+    wp.utils.array_scan(offsets_buf, offsets_buf, inclusive=False)
+    total = int(offsets_buf[count : count + 1].numpy()[0])
     payload = wp.empty(total, dtype=wp.uint8, device=DEVICE)
-    offset_buf = wp.array(offsets, dtype=wp.int32, device=DEVICE)
 
     def compact_once():
         wp.launch_tiled(
             compact_tiles,
             dim=count,
-            inputs=[scratch_buf, lengths_buf, offset_buf, scratch, payload],
+            inputs=[scratch_buf, offsets_buf, scratch, payload],
             block_dim=128,
             device=DEVICE,
         )

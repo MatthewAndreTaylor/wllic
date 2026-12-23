@@ -220,7 +220,7 @@ def encode_kernel(tile_w: int, tile_h: int, row_len: int):
         h: int,
         tx: int,
         scratch_buf: Arr,
-        lengths: wp.array[wp.int32],
+        offsets: wp.array[wp.int32],
     ):
         row = wp.zeros(shape=row_len, dtype=wp.int32)
         tile = wp.tid()
@@ -279,7 +279,7 @@ def encode_kernel(tile_w: int, tile_h: int, row_len: int):
         if bits.n > 0:
             scratch_buf[bits.pos] = wp.uint8(bits.acc & 255)
             bits.pos = bits.pos + 1
-        lengths[tile] = bits.pos - tile * scratch
+        offsets[tile] = bits.pos - tile * scratch
 
     return encode_tiles
 
@@ -380,7 +380,6 @@ def decode_kernel(tile_w: int, tile_h: int, row_len: int):
 @wp.kernel(enable_backward=False)
 def compact_tiles(
     scratch_buf: Arr,
-    lengths: wp.array[wp.int32],
     offsets: wp.array[wp.int32],
     scratch: int,
     payload: Arr,
@@ -388,7 +387,7 @@ def compact_tiles(
     tile, lane = wp.tid()
     src = tile * scratch
     dst = offsets[tile]
-    length = lengths[tile]
+    length = offsets[tile + 1] - dst
     i = lane
     while i < length:
         payload[dst + i] = scratch_buf[src + i]
@@ -428,8 +427,7 @@ class Codec:
         end = data_start + total
         host = self._ensure_pack(end)
         file_np = host.numpy()
-        if total > 0:
-            wp.copy(host[data_start:end], payload[:total])
+        wp.copy(host[data_start:end], payload[:total])
         struct.pack_into(">4sII", file_np, 0, MAGIC, w, h)
         table = file_np[HEADER_BYTES:data_start].view(">u4")
         np.add(offsets.view(np.uint32), np.uint32(data_start), out=table)
@@ -446,27 +444,25 @@ class Codec:
         scratch = scratch_bytes(self.tile_w, self.tile_h)
         buf = wp.array(image, dtype=wp.uint8, device=self.device)
         scratch_buf = wp.empty(n * scratch, dtype=wp.uint8, device=self.device)
-        lengths_buf = wp.empty(n, dtype=wp.int32, device=self.device)
-        offsets_buf = wp.empty(n, dtype=wp.int32, device=self.device)
+        offsets_buf = wp.empty(n + 1, dtype=wp.int32, device=self.device)
         payload = wp.empty(n * scratch, dtype=wp.uint8, device=self.device)
         wp.launch(
             self._encode_kernel,
             dim=n,
-            inputs=[buf, w, h, tx, scratch_buf, lengths_buf],
+            inputs=[buf, w, h, tx, scratch_buf, offsets_buf],
             block_dim=128,
             device=self.device,
         )
-        wp.utils.array_scan(lengths_buf, offsets_buf, inclusive=False)
+        wp.utils.array_scan(offsets_buf, offsets_buf, inclusive=False)
         wp.launch_tiled(
             compact_tiles,
             dim=n,
-            inputs=[scratch_buf, lengths_buf, offsets_buf, scratch, payload],
+            inputs=[scratch_buf, offsets_buf, scratch, payload],
             block_dim=128,
             device=self.device,
         )
         offsets = offsets_buf.numpy()
-        total = int(offsets[-1]) + int(lengths_buf[n - 1 : n].numpy()[0])
-        return self._pack(w, h, payload, offsets, total)
+        return self._pack(w, h, payload, offsets[:-1], int(offsets[-1]))
 
     def decode(self, data: bytes) -> np.ndarray:
         magic, w, h = struct.unpack_from(">4sII", data)

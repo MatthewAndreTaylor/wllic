@@ -345,17 +345,17 @@ def profile_main(work: Path) -> None:
         image = load_work_image(work, name)
         pix = wp.array(image, dtype=wp.uint8, device=DEVICE)
         scratch_buf = wp.empty(count * scratch, dtype=wp.uint8, device=DEVICE)
-        lengths_buf = wp.empty(count, dtype=wp.int32, device=DEVICE)
+        offsets_buf = wp.empty(count + 1, dtype=wp.int32, device=DEVICE)
 
         def launch_encode(
             pix=pix,
             scratch_buf=scratch_buf,
-            lengths_buf=lengths_buf,
+            offsets_buf=offsets_buf,
         ):
             wp.launch(
                 encode_tiles,
                 dim=count,
-                inputs=[pix, WIDTH, HEIGHT, tiles_x, scratch_buf, lengths_buf],
+                inputs=[pix, WIDTH, HEIGHT, tiles_x, scratch_buf, offsets_buf],
                 block_dim=128,
                 device=DEVICE,
             )
