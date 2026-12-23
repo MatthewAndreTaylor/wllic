@@ -34,7 +34,7 @@ if str(ROOT) not in sys.path:
 from benchmarks.images import HEIGHT, WIDTH, load_images, make_photo
 from benchmarks.support import pillow_available
 from wllic.codec import decode_kernel, encode_kernel, scratch_bytes, tile_grid
-from wllic.runtime import TILE_H, TILE_W, encode, kernels
+from wllic.runtime import TILE_H, TILE_W, encode
 
 ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
 README = ROOT / "README.md"
@@ -296,8 +296,8 @@ def prepare_work(work: Path) -> list[str]:
     print("compiling kernels and writing decode inputs...", flush=True)
     tiny = np.zeros((32, 32, 3), np.uint8)
     encode(tiny, tile_w=TILE_W, tile_h=TILE_H, device=DEVICE)
-    kernels(encode_kernel, TILE_W, TILE_H)
-    kernels(decode_kernel, TILE_W, TILE_H)
+    encode_kernel(TILE_W, TILE_H)
+    decode_kernel(TILE_W, TILE_H)
     conv_kernel(3)
     for name in names:
         image = images[name]
@@ -319,8 +319,8 @@ def load_work_image(work: Path, name: str) -> np.ndarray:
 def profile_main(work: Path) -> None:
     names = json.loads((work / "inputs.json").read_text(encoding="utf-8"))
     wp.init()
-    encode_tiles = kernels(encode_kernel, TILE_W, TILE_H)
-    decode_tiles = kernels(decode_kernel, TILE_W, TILE_H)
+    encode_tiles = encode_kernel(TILE_W, TILE_H)
+    decode_tiles = decode_kernel(TILE_W, TILE_H)
     scratch = scratch_bytes(TILE_W, TILE_H)
     tiles_x, _tiles_y, count = tile_grid(WIDTH, HEIGHT, TILE_W, TILE_H)
     conv = conv_kernel(3)
@@ -355,7 +355,7 @@ def profile_main(work: Path) -> None:
             wp.launch(
                 encode_tiles,
                 dim=count,
-                inputs=[pix, WIDTH, HEIGHT, tiles_x, count, scratch_buf, lengths_buf],
+                inputs=[pix, WIDTH, HEIGHT, tiles_x, scratch_buf, lengths_buf],
                 block_dim=128,
                 device=DEVICE,
             )
@@ -368,7 +368,7 @@ def profile_main(work: Path) -> None:
             wp.launch(
                 decode_tiles,
                 dim=count,
-                inputs=[src, WIDTH, HEIGHT, tiles_x, count, out],
+                inputs=[src, WIDTH, HEIGHT, tiles_x, out],
                 block_dim=128,
                 device=DEVICE,
             )

@@ -1,45 +1,37 @@
-"""Cached kernels, pinned pack buffer, and the public encode/decode calls."""
+"""Cached codec instances and the public encode/decode calls."""
 
 from __future__ import annotations
 
-from wllic.codec import decode_kernel, decode_tiles, encode_kernel, encode_tiles
-from wllic.tile import require_tile
+from wllic.codec import Codec
 
 TILE_W = 16
 TILE_H = 16
 
-_kernels: dict[tuple[str, int, int], object] = {}
-_pinned = None
-
-@require_tile
-def kernels(fn, tile_w: int = TILE_W, tile_h: int = TILE_H):
-    key = (fn.__name__, tile_w, tile_h)
-    compiled = _kernels.get(key)
-    if compiled is None:
-        compiled = fn(tile_w, tile_h)
-        _kernels[key] = compiled
-    return compiled
+_codecs: dict[tuple[int, int, str], Codec] = {}
 
 
-@require_tile
+def _codec(tile_w: int, tile_h: int, device: str) -> Codec:
+    key = (tile_w, tile_h, device)
+    instance = _codecs.get(key)
+    if instance is None:
+        instance = Codec(tile_w, tile_h, device)
+        _codecs[key] = instance
+    return instance
+
+
 def encode(
     pixels,
     tile_w: int = TILE_W,
     tile_h: int = TILE_H,
     device: str = "cuda:0",
 ) -> bytes:
-    global _pinned
-    kernel = kernels(encode_kernel, tile_w, tile_h)
-    blob, _pinned = encode_tiles(pixels, tile_w, tile_h, kernel, device=device, pinned=_pinned)
-    return blob
+    return _codec(tile_w, tile_h, device).encode(pixels)
 
 
-@require_tile
 def decode(
     data: bytes,
     tile_w: int = TILE_W,
     tile_h: int = TILE_H,
     device: str = "cuda:0",
 ):
-    kernel = kernels(decode_kernel, tile_w, tile_h)
-    return decode_tiles(data, tile_w, tile_h, kernel, device=device)
+    return _codec(tile_w, tile_h, device).decode(data)

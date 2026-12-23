@@ -16,7 +16,7 @@ import struct
 import numpy as np
 import warp as wp
 
-from wllic.tile import require_tile, tile_kernel
+from wllic.tile import tile_kernel
 
 MAGIC = b"wlli"
 HEADER_BYTES = 12
@@ -219,7 +219,6 @@ def encode_kernel(tile_w: int, tile_h: int, row_len: int):
         w: int,
         h: int,
         tx: int,
-        n: int,
         scratch_buf: Arr,
         lengths: wp.array[wp.int32],
     ):
@@ -356,7 +355,7 @@ def decode_pixel(
 
 @tile_kernel
 def decode_kernel(tile_w: int, tile_h: int, row_len: int):
-    def decode_tiles(data: Arr, w: int, h: int, tx: int, n: int, pix: Pix):
+    def decode_tiles(data: Arr, w: int, h: int, tx: int, pix: Pix):
         row = wp.zeros(shape=row_len, dtype=wp.int32)
         tile = wp.tid()
         x0, y0, tw, th = tile_bounds(tile, tx, tile_w, tile_h, w, h)
@@ -396,35 +395,6 @@ def compact_tiles(
         i = i + wp.block_dim()
 
 
-def _pack(w: int, h: int, payload, lengths, device: str, pinned):
-    n = int(lengths.shape[0])
-    total = int(payload.shape[0])
-    data_start = HEADER_BYTES + 4 * (n + 1)
-    end = data_start + total
-    header = struct.pack(">4sII", MAGIC, w, h)
-    table = np.empty(n + 1, dtype=np.uint32)
-    table[0] = data_start
-    table[1:] = data_start + np.cumsum(lengths, dtype=np.int64)
-    if pinned is None or int(pinned.shape[0]) < end:
-        pinned = wp.empty(end, dtype=wp.uint8, device="cpu", pinned=True)
-    file_np = pinned.numpy()
-    file_np[:HEADER_BYTES] = np.frombuffer(header, dtype=np.uint8)
-    file_np[HEADER_BYTES:data_start] = np.frombuffer(table.astype(">u4").tobytes(), dtype=np.uint8)
-    if total > 0:
-        tail = wp.array(
-            ptr=int(pinned.ptr) + data_start,
-            dtype=wp.uint8,
-            shape=total,
-            device="cpu",
-            pinned=True,
-            copy=False,
-        )
-        tail._ref = pinned
-        wp.copy(tail, payload)
-    wp.synchronize_device(device)
-    return file_np[:end].tobytes(), pinned
-
-
 def _require_rgb(pixels) -> np.ndarray:
     image = np.ascontiguousarray(pixels, dtype=np.uint8)
     if image.ndim != 3 or image.shape[2] != 3:
@@ -432,65 +402,85 @@ def _require_rgb(pixels) -> np.ndarray:
     return image
 
 
-@require_tile
-def encode_tiles(
-    pixels,
-    tile_w: int,
-    tile_h: int,
-    kernel,
-    device: str = "cuda:0",
-    pinned=None,
-):
-    scratch = scratch_bytes(tile_w, tile_h)
-    image = _require_rgb(pixels)
-    h, w = int(image.shape[0]), int(image.shape[1])
-    tx, _ty, n = tile_grid(w, h, tile_w, tile_h)
-    buf = wp.array(image, dtype=wp.uint8, device=device)
-    scratch_buf = wp.empty(n * scratch, dtype=wp.uint8, device=device)
-    lengths_buf = wp.empty(n, dtype=wp.int32, device=device)
-    wp.launch(
-        kernel,
-        dim=n,
-        inputs=[buf, w, h, tx, n, scratch_buf, lengths_buf],
-        block_dim=128,
-        device=device,
-    )
-    lengths = lengths_buf.numpy()
-    offsets = np.zeros(n, dtype=np.int32)
-    if n > 1:
-        offsets[1:] = np.cumsum(lengths[:-1], dtype=np.int64)
-    total = int(lengths.sum())
-    payload = wp.empty(total, dtype=wp.uint8, device=device)
-    wp.launch_tiled(
-        compact_tiles,
-        dim=n,
-        inputs=[scratch_buf, lengths_buf, wp.array(offsets, dtype=wp.int32, device=device), scratch, payload],
-        block_dim=128,
-        device=device,
-    )
-    return _pack(w, h, payload, lengths, device, pinned)
+class Codec:
+    """Encode and decode RGB images, reusing pinned host buffers across calls."""
 
+    def __init__(self, tile_w: int = 16, tile_h: int = 16, device: str = "cuda:0"):
+        if not isinstance(tile_w, int) or not isinstance(tile_h, int):
+            raise TypeError("tile width and height must be integers")
+        if tile_w < 1 or tile_h < 1:
+            raise ValueError("tile width and height must be positive")
+        self.tile_w = tile_w
+        self.tile_h = tile_h
+        self.device = device
+        self._pack_host = None
+        self._encode_kernel = encode_kernel(self.tile_w, self.tile_h)
+        self._decode_kernel = decode_kernel(self.tile_w, self.tile_h)
 
-@require_tile
-def decode_tiles(
-    data: bytes,
-    tile_w: int,
-    tile_h: int,
-    kernel,
-    device: str = "cuda:0",
-) -> np.ndarray:
-    magic, w, h = struct.unpack_from(">4sII", data)
-    if magic != MAGIC:
-        raise ValueError(f"bad magic {magic} in header, expected {MAGIC}")
-    tx, _ty, n = tile_grid(w, h, tile_w, tile_h)
-    src = wp.array(np.frombuffer(data, dtype=np.uint8), device=device)
-    out = wp.empty((h, w, 3), dtype=wp.uint8, device=device)
-    wp.launch(
-        kernel,
-        dim=n,
-        inputs=[src, w, h, tx, n, out],
-        block_dim=128,
-        device=device,
-    )
-    wp.synchronize_device(device)
-    return out.numpy()
+    def _ensure_pack(self, size: int):
+        if self._pack_host is None or int(self._pack_host.size) < size:
+            self._pack_host = wp.empty(size, dtype=wp.uint8, device="cpu", pinned=True)
+        return self._pack_host
+
+    def _pack(self, w: int, h: int, payload, offsets: np.ndarray, total: int) -> bytes:
+        n = int(offsets.shape[0])
+        data_start = HEADER_BYTES + 4 * n
+        end = data_start + total
+        host = self._ensure_pack(end)
+        file_np = host.numpy()
+        if total > 0:
+            wp.copy(host[data_start:end], payload[:total])
+        struct.pack_into(">4sII", file_np, 0, MAGIC, w, h)
+        table = file_np[HEADER_BYTES:data_start].view(">u4")
+        np.add(offsets.view(np.uint32), np.uint32(data_start), out=table)
+        wp.synchronize_device(self.device)
+        return file_np[:end].tobytes()
+
+    def encode(self, pixels) -> bytes:
+        image = _require_rgb(pixels)
+        h, w = int(image.shape[0]), int(image.shape[1])
+        tx, _ty, n = tile_grid(w, h, self.tile_w, self.tile_h)
+        if n == 0:
+            return struct.pack(">4sII", MAGIC, w, h)
+        
+        scratch = scratch_bytes(self.tile_w, self.tile_h)
+        buf = wp.array(image, dtype=wp.uint8, device=self.device)
+        scratch_buf = wp.empty(n * scratch, dtype=wp.uint8, device=self.device)
+        lengths_buf = wp.empty(n, dtype=wp.int32, device=self.device)
+        offsets_buf = wp.empty(n, dtype=wp.int32, device=self.device)
+        payload = wp.empty(n * scratch, dtype=wp.uint8, device=self.device)
+        wp.launch(
+            self._encode_kernel,
+            dim=n,
+            inputs=[buf, w, h, tx, scratch_buf, lengths_buf],
+            block_dim=128,
+            device=self.device,
+        )
+        wp.utils.array_scan(lengths_buf, offsets_buf, inclusive=False)
+        wp.launch_tiled(
+            compact_tiles,
+            dim=n,
+            inputs=[scratch_buf, lengths_buf, offsets_buf, scratch, payload],
+            block_dim=128,
+            device=self.device,
+        )
+        offsets = offsets_buf.numpy()
+        total = int(offsets[-1]) + int(lengths_buf[n - 1 : n].numpy()[0])
+        return self._pack(w, h, payload, offsets, total)
+
+    def decode(self, data: bytes) -> np.ndarray:
+        magic, w, h = struct.unpack_from(">4sII", data)
+        if magic != MAGIC:
+            raise ValueError(f"bad magic {magic} in header, expected {MAGIC}")
+        tx, _ty, n = tile_grid(w, h, self.tile_w, self.tile_h)
+        src = wp.array(np.frombuffer(data, dtype=np.uint8), device=self.device)
+        out = wp.empty((h, w, 3), dtype=wp.uint8, device=self.device)
+        wp.launch(
+            self._decode_kernel,
+            dim=n,
+            inputs=[src, w, h, tx, out],
+            block_dim=128,
+            device=self.device,
+        )
+        wp.synchronize_device(self.device)
+        return out.numpy()

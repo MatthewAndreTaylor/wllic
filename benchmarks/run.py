@@ -41,7 +41,7 @@ from wllic.codec import (
     scratch_bytes,
     tile_grid,
 )
-from wllic.runtime import TILE_H, TILE_W, decode, encode, kernels
+from wllic.runtime import TILE_H, TILE_W, decode, encode
 
 ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
 DEVICE = "cuda:0"
@@ -62,8 +62,8 @@ SHAPES = [
 
 
 def time_kernels(image: np.ndarray, tile_w: int, tile_h: int, start: wp.Event, end: wp.Event) -> dict:
-    encode_tiles = kernels(encode_kernel, tile_w, tile_h)
-    decode_tiles = kernels(decode_kernel, tile_w, tile_h)
+    encode_tiles = encode_kernel(tile_w, tile_h)
+    decode_tiles = decode_kernel(tile_w, tile_h)
     scratch = scratch_bytes(tile_w, tile_h)
     height, width = int(image.shape[0]), int(image.shape[1])
     tiles_x, _tiles_y, count = tile_grid(width, height, tile_w, tile_h)
@@ -75,7 +75,7 @@ def time_kernels(image: np.ndarray, tile_w: int, tile_h: int, start: wp.Event, e
         wp.launch(
             encode_tiles,
             dim=count,
-            inputs=[pixels, width, height, tiles_x, count, scratch_buf, lengths_buf],
+            inputs=[pixels, width, height, tiles_x, scratch_buf, lengths_buf],
             block_dim=128,
             device=DEVICE,
         )
@@ -119,7 +119,7 @@ def time_kernels(image: np.ndarray, tile_w: int, tile_h: int, start: wp.Event, e
         wp.launch(
             decode_tiles,
             dim=count,
-            inputs=[src, width, height, tiles_x, count, out],
+            inputs=[src, width, height, tiles_x, out],
             block_dim=128,
             device=DEVICE,
         )
